@@ -1,0 +1,105 @@
+name: Build Herald for Windows
+
+# Runs in this public repo (free Actions minutes). The source lives in the private kaisye/herald:
+# it is checked out with a read-only token, built, and only the signed installer, the updater
+# archive and latest.json are published here. The macOS build is made, signed and notarized on the
+# maintainer's Mac (docs/release.md in kaisye/herald) and added to the same release.
+#
+# Start it by pushing a tag vX.Y.Z here (the same tag must exist in kaisye/herald), or by hand
+# from the Actions tab with the tag as input. Logs are public: nothing secret is printed.
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag in kaisye/herald to build, e.g. v1.0.1"
+        required: true
+
+permissions:
+  contents: write
+
+env:
+  TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    steps:
+      - name: Check secrets
+        shell: bash
+        env:
+          HERALD_SOURCE_TOKEN: ${{ secrets.HERALD_SOURCE_TOKEN }}
+          HERALD_SIGNING_KEY: ${{ secrets.HERALD_SIGNING_KEY }}
+        run: |
+          [ -n "$HERALD_SOURCE_TOKEN" ] || { echo "::error::Missing HERALD_SOURCE_TOKEN (read-only token for kaisye/herald)."; exit 1; }
+          [ -n "$HERALD_SIGNING_KEY" ] || { echo "::error::Missing HERALD_SIGNING_KEY (updater private key)."; exit 1; }
+
+      - name: Check out the source (kaisye/herald at ${{ env.TAG }})
+        uses: actions/checkout@v5
+        with:
+          repository: kaisye/herald
+          ref: ${{ env.TAG }}
+          token: ${{ secrets.HERALD_SOURCE_TOKEN }}
+          path: src
+          persist-credentials: false
+
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+
+      - uses: actions/setup-node@v5
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: src/app/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Freeze the backend sidecar
+        shell: bash
+        working-directory: src
+        run: |
+          python -m pip install --quiet --upgrade pip
+          python -m pip install --quiet -r api/requirements.txt pyinstaller
+          scripts/build-backend.sh
+
+      - name: Smoke-test the sidecar
+        shell: bash
+        working-directory: src
+        run: |
+          SIDECAR=app/src-tauri/binaries/herald-api-x86_64-pc-windows-msvc.exe
+          test -f "$SIDECAR"
+          AETHER_API_PORT=19390 AETHER_DATA_DIR="$RUNNER_TEMP/herald-smoke" "$SIDECAR" >"$RUNNER_TEMP/backend.log" 2>&1 &
+          for attempt in $(seq 1 90); do
+            if curl --fail --silent http://127.0.0.1:19390/health >/dev/null; then
+              echo "Packaged backend answered /health."
+              exit 0
+            fi
+            sleep 1
+          done
+          echo "::error::Packaged backend did not answer within 90 seconds."
+          tail -n 40 "$RUNNER_TEMP/backend.log"
+          exit 1
+
+      - name: Install JS dependencies
+        working-directory: src/app
+        run: npm ci
+
+      - name: Build, sign and release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.HERALD_SIGNING_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.HERALD_SIGNING_KEY_PASSWORD }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectPath: src/app
+          tagName: ${{ env.TAG }}
+          releaseName: "Herald v__VERSION__"
+          releaseDraft: true
+          prerelease: false
+          retryAttempts: 1
+          args: --target x86_64-pc-windows-msvc --bundles nsis
